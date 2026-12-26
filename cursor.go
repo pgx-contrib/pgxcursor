@@ -59,7 +59,7 @@ func (c *Querier) Query(ctx context.Context, query string, args ...any) (pgx.Row
 	return cursor, nil
 }
 
-var _ pgx.Rows = &Rows{}
+var _ pgx.Rows = (*Rows)(nil)
 
 // Rows is a wrapper around pgx.Rows.
 type Rows struct {

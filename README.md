@@ -4,6 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcursor)](https://github.com/pgx-contrib/pgxcursor/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxcursor.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxcursor)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxcursor)](./LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 
 cursor-based row iterator for [pgx v5](https://github.com/jackc/pgx).
 
