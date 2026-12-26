@@ -20,17 +20,26 @@ import (
 
 // fakeTx implements pgx.Tx. Only Exec, Query, Rollback, and Conn are wired up.
 type fakeTx struct {
-	execErr    error
-	queryRows  pgx.Rows
-	queryErr   error
-	rollbackErr error
-	conn       *pgx.Conn
+	execErr        error
+	execSQL        string
+	queryRows      pgx.Rows
+	queryErr       error
+	querySQLs      []string
+	queryCalls     int
+	rollbackErr    error
+	rollbackCalls  int
+	rollbackCtxErr error
+	conn           *pgx.Conn
 }
 
-func (f *fakeTx) Begin(ctx context.Context) (pgx.Tx, error)        { return f, nil }
-func (f *fakeTx) Commit(ctx context.Context) error                  { return nil }
-func (f *fakeTx) Rollback(ctx context.Context) error                { return f.rollbackErr }
-func (f *fakeTx) Conn() *pgx.Conn                                   { return f.conn }
+func (f *fakeTx) Begin(ctx context.Context) (pgx.Tx, error) { return f, nil }
+func (f *fakeTx) Commit(ctx context.Context) error          { return nil }
+func (f *fakeTx) Rollback(ctx context.Context) error {
+	f.rollbackCalls++
+	f.rollbackCtxErr = ctx.Err()
+	return f.rollbackErr
+}
+func (f *fakeTx) Conn() *pgx.Conn { return f.conn }
 func (f *fakeTx) CopyFrom(_ context.Context, _ pgx.Identifier, _ []string, _ pgx.CopyFromSource) (int64, error) {
 	return 0, nil
 }
@@ -39,10 +48,13 @@ func (f *fakeTx) LargeObjects() pgx.LargeObjects                              { 
 func (f *fakeTx) Prepare(_ context.Context, _, _ string) (*pgconn.StatementDescription, error) {
 	return nil, nil
 }
-func (f *fakeTx) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	f.execSQL = sql
 	return pgconn.CommandTag{}, f.execErr
 }
-func (f *fakeTx) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+func (f *fakeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	f.queryCalls++
+	f.querySQLs = append(f.querySQLs, sql)
 	return f.queryRows, f.queryErr
 }
 func (f *fakeTx) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row { return nil }
@@ -272,12 +284,12 @@ var _ = Describe("Rows.CommandTag()", func() {
 })
 
 var _ = Describe("Rows.Scan()", func() {
-	It("returns nil when rows is nil (before Next)", func() {
+	It("returns error when Scan is called before Next", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
 		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(rows.Scan()).To(BeNil())
+		Expect(rows.Scan()).To(HaveOccurred())
 		rows.Close()
 	})
 })
@@ -294,15 +306,93 @@ var _ = Describe("Rows.RawValues()", func() {
 })
 
 var _ = Describe("Rows.Values()", func() {
-	It("returns nil, nil when rows is nil", func() {
+	It("returns error when rows is nil", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
 		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		vals, err := rows.Values()
-		Expect(err).To(BeNil())
+		Expect(err).To(HaveOccurred())
 		Expect(vals).To(BeNil())
 		rows.Close()
+	})
+})
+
+var _ = Describe("P0 safety and error handling", func() {
+	It("handles nil Querier and nil Rows safely", func() {
+		var nilQ *pgxcursor.Querier
+		_, err := nilQ.Query(context.Background(), "SELECT 1")
+		Expect(err).To(HaveOccurred())
+
+		emptyQ := &pgxcursor.Querier{}
+		_, err = emptyQ.Query(context.Background(), "SELECT 1")
+		Expect(err).To(HaveOccurred())
+
+		emptyRows := &pgxcursor.Rows{}
+		Expect(emptyRows.Conn()).To(BeNil())
+		Expect(emptyRows.Err()).To(BeNil())
+		Expect(emptyRows.Next()).To(BeFalse())
+		Expect(func() { emptyRows.Close() }).NotTo(Panic())
+	})
+
+	It("stops issuing FETCH when inner rows reports an error", func() {
+		inner := &fakeRows{total: 1, err: errors.New("stream broken")}
+		tx := &fakeTx{queryRows: inner}
+		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+
+		rows, err := q.Query(context.Background(), "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rows.Next()).To(BeTrue())
+		Expect(rows.Next()).To(BeFalse())
+		Expect(tx.queryCalls).To(Equal(1))
+		Expect(rows.Err()).To(MatchError("stream broken"))
+		rows.Close()
+	})
+
+	It("Close is idempotent and preserves prior fetch error over rollback error", func() {
+		tx := &fakeTx{
+			queryErr:    errors.New("fetch failed"),
+			rollbackErr: errors.New("rollback failed"),
+		}
+		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+
+		rows, err := q.Query(context.Background(), "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rows.Next()).To(BeFalse())
+		Expect(rows.Err()).To(MatchError("fetch failed"))
+
+		rows.Close()
+		rows.Close()
+		Expect(tx.rollbackCalls).To(Equal(1))
+		Expect(rows.Err()).To(MatchError("fetch failed"))
+	})
+
+	It("Close rolls back with a non-canceled context even if Query ctx was canceled", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		tx := &fakeTx{queryRows: newFakeRows(0)}
+		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+
+		rows, err := q.Query(ctx, "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
+		cancel()
+		rows.Close()
+
+		Expect(tx.rollbackCalls).To(Equal(1))
+		Expect(tx.rollbackCtxErr).To(BeNil())
+	})
+
+	It("uses consistent quoted cursor identifier in DECLARE and FETCH", func() {
+		tx := &fakeTx{queryRows: newFakeRows(0)}
+		q := &pgxcursor.Querier{Capacity: 10, Querier: &fakeQueryable{tx: tx}}
+
+		rows, err := q.Query(context.Background(), "SELECT 1")
+		Expect(err).NotTo(HaveOccurred())
+		rows.Next()
+		rows.Close()
+
+		Expect(tx.execSQL).To(HavePrefix(`DECLARE "c`))
+		Expect(tx.querySQLs).To(HaveLen(1))
+		Expect(tx.querySQLs[0]).To(HavePrefix(`FETCH 10 FROM "c`))
 	})
 })
 

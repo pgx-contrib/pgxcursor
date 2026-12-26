@@ -25,7 +25,7 @@ func ExampleQuerier() {
 
 	querier := &pgxcursor.Querier{Querier: conn}
 	// start the cursor
-	rows, err := querier.Query(context.TODO(), "SELECT * FROM user")
+	rows, err := querier.Query(context.TODO(), "SELECT * FROM users")
 	if err != nil {
 		panic(err)
 	}
