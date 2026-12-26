@@ -1,8 +1,13 @@
+// Package pgxcursor provides a PostgreSQL server-side cursor iterator
+// implementing [pgx.Rows] for [github.com/jackc/pgx/v5].
 package pgxcursor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -10,173 +15,254 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Queryable is the interface that wraps the Query method.
+var (
+	errNilQuerier   = errors.New("pgxcursor: nil querier")
+	errNoCurrentRow = errors.New("pgxcursor: no current row")
+)
+
+// Queryable is the minimal transaction-starting interface required by [Querier]
+// (satisfied by [*pgxpool.Pool], [*pgx.Conn], and [pgx.Tx]).
 type Queryable interface {
-	// Begin starts a pseudo nested transaction.
+	// Begin starts a transaction or pseudo nested transaction.
 	Begin(ctx context.Context) (pgx.Tx, error)
-	// Exec executes a query that doesn't return rows.
-	Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error)
-	// Query executes a query that returns rows.
-	Query(ctx context.Context, query string, args ...any) (pgx.Rows, error)
 }
 
-// Querier represents a PostgreSQL cursor querier.
+type txBeginner interface {
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+}
+
+// Querier executes queries via PostgreSQL server-side cursors.
 type Querier struct {
-	// Capacity is the maximum number of rows to fetch for each iteration.
-	Capacity int
-	// Querier is the interface that wraps the Query method.
-	Querier Queryable
+	querier Queryable
+	config  *config
 }
 
-// Query executes a query that returns rows.
+// New creates a new [Querier] wrapping q and configured with opts.
+func New(q Queryable, opts ...Option) *Querier {
+	return &Querier{
+		querier: q,
+		config:  newConfig(opts...),
+	}
+}
+
+func (c *Querier) cfg() *config {
+	if c != nil && c.config != nil {
+		return c.config
+	}
+	return defaultConfig
+}
+
+// Query declares a server-side cursor for query and returns a [pgx.Rows]
+// iterator that fetches rows in batches.
 func (c *Querier) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	// predefined cursor name
+	if c == nil || c.querier == nil {
+		return nil, errNilQuerier
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	cfg := c.cfg()
 	name := fmt.Sprintf("c%x", uuid.New())
 
-	// begin a transaction
-	tx, err := c.Querier.Begin(ctx)
+	var (
+		tx  pgx.Tx
+		err error
+	)
+	if cfg.txOptions != nil {
+		if beginner, ok := c.querier.(txBeginner); ok {
+			tx, err = beginner.BeginTx(ctx, *cfg.txOptions)
+		} else {
+			tx, err = c.querier.Begin(ctx)
+		}
+	} else {
+		tx, err = c.querier.Begin(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	query = fmt.Sprintf("DECLARE %q CURSOR FOR %s", name, query)
-	// declare the cursor
-	if _, err := tx.Exec(ctx, query, args...); err != nil {
-		// rollback the transaction
-		tx.Rollback(ctx)
-		// return the error
+	declareSQL := buildDeclareSQL(name, query, cfg)
+	if _, err := tx.Exec(ctx, declareSQL, args...); err != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.closeTimeout)
+		defer cancel()
+		_ = tx.Rollback(rbCtx)
 		return nil, err
 	}
 
-	// prepare the cursor
-	cursor := &Rows{
-		tx:   tx,
-		ctx:  ctx,
-		cap:  c.Capacity,
-		name: name,
+	return &Rows{
+		tx:           tx,
+		ctx:          ctx,
+		cap:          cfg.capacity,
+		closeTimeout: cfg.closeTimeout,
+		name:         name,
+	}, nil
+}
+
+func buildDeclareSQL(name, query string, cfg *config) string {
+	var b strings.Builder
+	b.WriteString("DECLARE ")
+	b.WriteString(pgx.Identifier{name}.Sanitize())
+	if cfg.scroll != nil {
+		if *cfg.scroll {
+			b.WriteString(" SCROLL")
+		} else {
+			b.WriteString(" NO SCROLL")
+		}
 	}
-
-	return cursor, nil
+	b.WriteString(" CURSOR")
+	if cfg.hold {
+		b.WriteString(" WITH HOLD")
+	}
+	b.WriteString(" FOR ")
+	b.WriteString(query)
+	return b.String()
 }
 
-var _ pgx.Rows = &Rows{}
+var _ pgx.Rows = (*Rows)(nil)
 
-// Rows is a wrapper around pgx.Rows.
+// Rows is a [pgx.Rows] implementation backed by a PostgreSQL cursor.
 type Rows struct {
-	cap  int
-	err  error
-	name string
-	tx   pgx.Tx
-	rows pgx.Rows
-	ctx  context.Context
+	cap          int
+	closeTimeout time.Duration
+	err          error
+	name         string
+	tx           pgx.Tx
+	rows         pgx.Rows
+	ctx          context.Context
+	closed       bool
 }
 
-// Err implements pgx.Rows.
+// Err implements [pgx.Rows].
 func (r *Rows) Err() error {
+	if r == nil {
+		return nil
+	}
 	if r.rows != nil {
-		return r.rows.Err()
+		if err := r.rows.Err(); err != nil {
+			return err
+		}
 	}
 	return r.err
 }
 
-// Conn implements pgx.Rows.
+// Conn implements [pgx.Rows].
 func (r *Rows) Conn() *pgx.Conn {
+	if r == nil || r.tx == nil {
+		return nil
+	}
 	return r.tx.Conn()
 }
 
-// Close implements pgx.Rows.
+// Close implements [pgx.Rows].
 func (r *Rows) Close() {
+	if r == nil || r.closed {
+		return
+	}
+	r.closed = true
+
 	if r.rows != nil {
-		// close the rows
 		r.close()
 	}
-	// rollback the transaction
-	if err := r.tx.Rollback(r.ctx); err != nil {
-		r.err = err
+	if r.tx != nil {
+		base := r.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		timeout := r.closeTimeout
+		if timeout <= 0 {
+			timeout = defaultCloseTimeout
+		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(base), timeout)
+		defer cancel()
+		if err := r.tx.Rollback(rbCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && r.err == nil {
+			r.err = err
+		}
 	}
 }
 
-// FieldDescriptions implements pgx.Rows.
+// FieldDescriptions implements [pgx.Rows].
 func (r *Rows) FieldDescriptions() []pgconn.FieldDescription {
-	if r.rows != nil {
+	if r != nil && r.rows != nil {
 		return r.rows.FieldDescriptions()
 	}
-	// noop
 	return nil
 }
 
-// TypeMap implements pgx.Rows.
+// TypeMap implements [pgx.Rows].
 func (r *Rows) TypeMap() *pgtype.Map {
-	if r.rows != nil {
+	if r != nil && r.rows != nil {
 		return r.rows.TypeMap()
 	}
-	// noop
 	return nil
 }
 
-// CommandTag implements pgx.Rows.
+// CommandTag implements [pgx.Rows].
 func (r *Rows) CommandTag() pgconn.CommandTag {
-	if r.rows != nil {
+	if r != nil && r.rows != nil {
 		return r.rows.CommandTag()
 	}
-	// noop
 	return pgconn.CommandTag{}
 }
 
-// Next implements pgx.Rows.
+// Next implements [pgx.Rows].
 func (r *Rows) Next() bool {
+	if r == nil || r.closed || r.err != nil {
+		return false
+	}
+
 	if r.rows == nil {
-		// move the cursor
 		return r.next()
 	}
 
 	if !r.rows.Next() {
-		// close the rows
 		r.close()
-		// move to the next row
+		if r.err != nil {
+			return false
+		}
 		return r.next()
 	}
 
 	return true
 }
 
-// Scan implements pgx.Rows.
+// Scan implements [pgx.Rows].
 func (r *Rows) Scan(dest ...any) error {
-	if r.rows != nil {
-		return r.rows.Scan(dest...)
+	if r == nil || r.rows == nil {
+		return errNoCurrentRow
 	}
-	// noop
-	return nil
+	return r.rows.Scan(dest...)
 }
 
-// RawValues implements pgx.Rows.
+// RawValues implements [pgx.Rows].
 func (r *Rows) RawValues() [][]byte {
-	if r.rows != nil {
+	if r != nil && r.rows != nil {
 		return r.rows.RawValues()
 	}
-	// noop
 	return nil
 }
 
-// Values implements pgx.Rows.
+// Values implements [pgx.Rows].
 func (r *Rows) Values() ([]any, error) {
-	if r.rows != nil {
-		return r.rows.Values()
+	if r == nil || r.rows == nil {
+		return nil, errNoCurrentRow
 	}
-	// noop
-	return nil, nil
+	return r.rows.Values()
 }
 
-// next fetches the next rows.
 func (r *Rows) next() bool {
-	var query string
-	// prepare the query
-	if r.cap > 0 {
-		query = fmt.Sprintf("FETCH %d FROM %v", r.cap, r.name)
-	} else {
-		query = fmt.Sprintf("FETCH NEXT FROM %v", r.name)
+	if r.tx == nil {
+		return false
 	}
-	// if name is empty, then the cursor is not declared
+
+	ident := pgx.Identifier{r.name}.Sanitize()
+	var query string
+	if r.cap > 0 {
+		query = fmt.Sprintf("FETCH %d FROM %s", r.cap, ident)
+	} else {
+		query = fmt.Sprintf("FETCH NEXT FROM %s", ident)
+	}
+
 	if r.rows, r.err = r.tx.Query(r.ctx, query); r.err != nil {
 		return false
 	}
@@ -184,12 +270,10 @@ func (r *Rows) next() bool {
 	return r.rows.Next()
 }
 
-// close closes the rows and sets the error if any.
 func (r *Rows) close() {
-	// close the rows
 	r.rows.Close()
-	// set the error if any
-	r.err = r.rows.Err()
-	// reset the rows
+	if err := r.rows.Err(); err != nil && r.err == nil {
+		r.err = err
+	}
 	r.rows = nil
 }
