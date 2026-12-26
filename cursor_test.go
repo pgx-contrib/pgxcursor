@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -88,27 +89,30 @@ func (r *fakeRows) TypeMap() *pgtype.Map                          { return nil }
 
 // fakeQueryable implements pgxcursor.Queryable; Begin returns a configured fakeTx.
 type fakeQueryable struct {
-	tx      *fakeTx
-	beginErr error
+	tx          *fakeTx
+	beginErr    error
+	beginTxOpts *pgx.TxOptions
 }
 
 func (q *fakeQueryable) Begin(_ context.Context) (pgx.Tx, error) {
 	return q.tx, q.beginErr
 }
-func (q *fakeQueryable) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, nil
+
+type fakeTxBeginner struct {
+	*fakeQueryable
 }
-func (q *fakeQueryable) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
-	return nil, nil
+
+func (q *fakeTxBeginner) BeginTx(_ context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	cp := opts
+	q.beginTxOpts = &cp
+	return q.tx, q.beginErr
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────
 
 var _ = Describe("Querier.Query()", func() {
 	It("returns error when Begin fails", func() {
-		q := &pgxcursor.Querier{
-			Querier: &fakeQueryable{beginErr: errors.New("begin failed")},
-		}
+		q := pgxcursor.New(&fakeQueryable{beginErr: errors.New("begin failed")})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).To(MatchError("begin failed"))
 		Expect(rows).To(BeNil())
@@ -116,7 +120,7 @@ var _ = Describe("Querier.Query()", func() {
 
 	It("returns error when DECLARE fails and rolls back the transaction", func() {
 		tx := &fakeTx{execErr: errors.New("syntax error")}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "INVALID SQL")
 		Expect(err).To(MatchError("syntax error"))
 		Expect(rows).To(BeNil())
@@ -124,7 +128,7 @@ var _ = Describe("Querier.Query()", func() {
 
 	It("returns Rows on success", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows).NotTo(BeNil())
@@ -136,7 +140,7 @@ var _ = Describe("Querier.Query()", func() {
 		// the second DECLARE would fail on a real DB.
 		for i := 0; i < 3; i++ {
 			tx := &fakeTx{queryRows: newFakeRows(0)}
-			q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+			q := pgxcursor.New(&fakeQueryable{tx: tx})
 			rows, err := q.Query(context.Background(), "SELECT 1")
 			Expect(err).NotTo(HaveOccurred())
 			rows.Close()
@@ -149,7 +153,7 @@ var _ = Describe("Rows.Next()", func() {
 		It("fetches one row at a time", func() {
 			inner := newFakeRows(1)
 			tx := &fakeTx{queryRows: inner}
-			q := &pgxcursor.Querier{Capacity: 0, Querier: &fakeQueryable{tx: tx}}
+			q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(0))
 			rows, err := q.Query(context.Background(), "SELECT 1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rows.Next()).To(BeTrue())
@@ -159,7 +163,7 @@ var _ = Describe("Rows.Next()", func() {
 		It("returns false when exhausted", func() {
 			inner := newFakeRows(0)
 			tx := &fakeTx{queryRows: inner}
-			q := &pgxcursor.Querier{Capacity: 0, Querier: &fakeQueryable{tx: tx}}
+			q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(0))
 			rows, err := q.Query(context.Background(), "SELECT 1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rows.Next()).To(BeFalse())
@@ -171,7 +175,7 @@ var _ = Describe("Rows.Next()", func() {
 		It("fetches a batch and iterates", func() {
 			inner := newFakeRows(3)
 			tx := &fakeTx{queryRows: inner}
-			q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+			q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(5))
 			rows, err := q.Query(context.Background(), "SELECT 1")
 			Expect(err).NotTo(HaveOccurred())
 
@@ -189,7 +193,7 @@ var _ = Describe("Rows.Next()", func() {
 		It("returns false when no more rows", func() {
 			inner := newFakeRows(0)
 			tx := &fakeTx{queryRows: inner}
-			q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+			q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(5))
 			rows, err := q.Query(context.Background(), "SELECT 1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rows.Next()).To(BeFalse())
@@ -200,7 +204,7 @@ var _ = Describe("Rows.Next()", func() {
 	It("returns false and records error when FETCH query fails", func() {
 		// queryRows must be nil when queryErr is set — mirrors real pgx behaviour
 		fq := &fakeQueryable{tx: &fakeTx{queryRows: nil, queryErr: errors.New("fetch error")}}
-		q := &pgxcursor.Querier{Capacity: 0, Querier: fq}
+		q := pgxcursor.New(fq, pgxcursor.WithCapacity(0))
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows.Next()).To(BeFalse())
@@ -213,7 +217,7 @@ var _ = Describe("Rows.Close()", func() {
 	It("closes inner rows when present", func() {
 		inner := newFakeRows(1)
 		tx := &fakeTx{queryRows: inner}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Next() // causes inner rows to be set
@@ -223,7 +227,7 @@ var _ = Describe("Rows.Close()", func() {
 
 	It("rolls back the transaction", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Close()
@@ -233,7 +237,7 @@ var _ = Describe("Rows.Close()", func() {
 
 	It("records rollback error in Err() when rollback fails", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0), rollbackErr: errors.New("rollback failed")}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Close()
@@ -244,7 +248,7 @@ var _ = Describe("Rows.Close()", func() {
 var _ = Describe("Rows.Err()", func() {
 	It("returns nil when no error", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Close()
@@ -253,7 +257,7 @@ var _ = Describe("Rows.Err()", func() {
 
 	It("returns captured error after close with rollback error", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0), rollbackErr: errors.New("rb err")}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Close()
@@ -264,7 +268,7 @@ var _ = Describe("Rows.Err()", func() {
 var _ = Describe("Rows.FieldDescriptions()", func() {
 	It("returns nil before first Next()", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows.FieldDescriptions()).To(BeNil())
@@ -275,7 +279,7 @@ var _ = Describe("Rows.FieldDescriptions()", func() {
 var _ = Describe("Rows.CommandTag()", func() {
 	It("returns empty CommandTag before first Next()", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows.CommandTag()).To(Equal(pgconn.CommandTag{}))
@@ -286,7 +290,7 @@ var _ = Describe("Rows.CommandTag()", func() {
 var _ = Describe("Rows.Scan()", func() {
 	It("returns error when Scan is called before Next", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows.Scan()).To(HaveOccurred())
@@ -297,7 +301,7 @@ var _ = Describe("Rows.Scan()", func() {
 var _ = Describe("Rows.RawValues()", func() {
 	It("returns nil when rows is nil", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rows.RawValues()).To(BeNil())
@@ -308,7 +312,7 @@ var _ = Describe("Rows.RawValues()", func() {
 var _ = Describe("Rows.Values()", func() {
 	It("returns error when rows is nil", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx})
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		vals, err := rows.Values()
@@ -338,7 +342,7 @@ var _ = Describe("P0 safety and error handling", func() {
 	It("stops issuing FETCH when inner rows reports an error", func() {
 		inner := &fakeRows{total: 1, err: errors.New("stream broken")}
 		tx := &fakeTx{queryRows: inner}
-		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(5))
 
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
@@ -354,7 +358,7 @@ var _ = Describe("P0 safety and error handling", func() {
 			queryErr:    errors.New("fetch failed"),
 			rollbackErr: errors.New("rollback failed"),
 		}
-		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(5))
 
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
@@ -370,7 +374,7 @@ var _ = Describe("P0 safety and error handling", func() {
 	It("Close rolls back with a non-canceled context even if Query ctx was canceled", func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Capacity: 5, Querier: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(&fakeQueryable{tx: tx}, pgxcursor.WithCapacity(5), pgxcursor.WithCloseTimeout(2*time.Second))
 
 		rows, err := q.Query(ctx, "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
@@ -381,16 +385,25 @@ var _ = Describe("P0 safety and error handling", func() {
 		Expect(tx.rollbackCtxErr).To(BeNil())
 	})
 
-	It("uses consistent quoted cursor identifier in DECLARE and FETCH", func() {
+	It("uses consistent quoted cursor identifier and supports WithHold, WithScroll, and WithTxOptions", func() {
 		tx := &fakeTx{queryRows: newFakeRows(0)}
-		q := &pgxcursor.Querier{Capacity: 10, Querier: &fakeQueryable{tx: tx}}
+		fq := &fakeTxBeginner{fakeQueryable: &fakeQueryable{tx: tx}}
+		q := pgxcursor.New(fq,
+			nil,
+			pgxcursor.WithCapacity(10),
+			pgxcursor.WithHold(true),
+			pgxcursor.WithScroll(false),
+			pgxcursor.WithTxOptions(pgx.TxOptions{AccessMode: pgx.ReadOnly}),
+		)
 
 		rows, err := q.Query(context.Background(), "SELECT 1")
 		Expect(err).NotTo(HaveOccurred())
 		rows.Next()
 		rows.Close()
 
-		Expect(tx.execSQL).To(HavePrefix(`DECLARE "c`))
+		Expect(fq.beginTxOpts).NotTo(BeNil())
+		Expect(fq.beginTxOpts.AccessMode).To(Equal(pgx.ReadOnly))
+		Expect(tx.execSQL).To(ContainSubstring(" NO SCROLL CURSOR WITH HOLD FOR SELECT 1"))
 		Expect(tx.querySQLs).To(HaveLen(1))
 		Expect(tx.querySQLs[0]).To(HavePrefix(`FETCH 10 FROM "c`))
 	})
@@ -439,7 +452,7 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("iterates all rows with Capacity 0 (FETCH NEXT)", func() {
-		q := &pgxcursor.Querier{Capacity: 0, Querier: pool}
+		q := pgxcursor.New(pool, pgxcursor.WithCapacity(0))
 		rows, err := q.Query(context.Background(), "SELECT id, name FROM cursor_test ORDER BY id")
 		Expect(err).NotTo(HaveOccurred())
 		defer rows.Close()
@@ -453,7 +466,7 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("iterates all rows with Capacity 5 (FETCH N)", func() {
-		q := &pgxcursor.Querier{Capacity: 5, Querier: pool}
+		q := pgxcursor.New(pool, pgxcursor.WithCapacity(5))
 		rows, err := q.Query(context.Background(), "SELECT id, name FROM cursor_test ORDER BY id")
 		Expect(err).NotTo(HaveOccurred())
 		defer rows.Close()
@@ -467,7 +480,7 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("iterates all rows with Capacity > row count", func() {
-		q := &pgxcursor.Querier{Capacity: 100, Querier: pool}
+		q := pgxcursor.New(pool, pgxcursor.WithCapacity(100))
 		rows, err := q.Query(context.Background(), "SELECT id, name FROM cursor_test ORDER BY id")
 		Expect(err).NotTo(HaveOccurred())
 		defer rows.Close()
@@ -481,7 +494,7 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("Close() is idempotent and Err() is nil after normal iteration", func() {
-		q := &pgxcursor.Querier{Capacity: 5, Querier: pool}
+		q := pgxcursor.New(pool, pgxcursor.WithCapacity(5))
 		rows, err := q.Query(context.Background(), "SELECT id FROM cursor_test")
 		Expect(err).NotTo(HaveOccurred())
 		for rows.Next() {
@@ -492,13 +505,13 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("returns error for invalid SQL, rolls back", func() {
-		q := &pgxcursor.Querier{Querier: pool}
+		q := pgxcursor.New(pool)
 		_, err := q.Query(context.Background(), "SELECT * FROM nonexistent_table_xyz")
 		Expect(err).To(HaveOccurred())
 	})
 
 	It("FieldDescriptions() returns column info after first Next()", func() {
-		q := &pgxcursor.Querier{Capacity: 1, Querier: pool}
+		q := pgxcursor.New(pool, pgxcursor.WithCapacity(1))
 		rows, err := q.Query(context.Background(), "SELECT id, name FROM cursor_test ORDER BY id LIMIT 1")
 		Expect(err).NotTo(HaveOccurred())
 		defer rows.Close()
@@ -508,7 +521,7 @@ var _ = Describe("Integration", Ordered, func() {
 	})
 
 	It("Conn() returns a valid *pgx.Conn", func() {
-		q := &pgxcursor.Querier{Querier: pool}
+		q := pgxcursor.New(pool)
 		rows, err := q.Query(context.Background(), "SELECT id FROM cursor_test")
 		Expect(err).NotTo(HaveOccurred())
 		defer rows.Close()

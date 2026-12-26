@@ -48,10 +48,10 @@ func main() {
     }
     defer pool.Close()
 
-    querier := &pgxcursor.Querier{
-        Querier:  pool,
-        Capacity: 100, // fetch 100 rows per round-trip
-    }
+    querier := pgxcursor.New(pool,
+        pgxcursor.WithCapacity(100), // fetch 100 rows per round-trip
+        pgxcursor.WithTxOptions(pgx.TxOptions{AccessMode: pgx.ReadOnly}),
+    )
 
     rows, err := querier.Query(context.Background(), "SELECT id, name FROM users ORDER BY id")
     if err != nil {
