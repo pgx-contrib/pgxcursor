@@ -1,7 +1,7 @@
 # pgxcursor
 
 [![CI](https://github.com/pgx-contrib/pgxcursor/actions/workflows/ci.yml/badge.svg)](https://github.com/pgx-contrib/pgxcursor/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcursor)](https://github.com/pgx-contrib/pgxcursor/releases)
+[![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcursor?include_prereleases)](https://github.com/pgx-contrib/pgxcursor/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxcursor.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxcursor)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxcursor)](./LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
@@ -12,7 +12,7 @@ cursor-based row iterator for [pgx v5](https://github.com/jackc/pgx).
 ## Features
 
 - Drop-in `pgx.Rows` implementation — works with `pgx.RowToStructByName` and friends
-- Configurable `Capacity` for batch-fetching (`FETCH N`) or single-row (`FETCH NEXT`)
+- Configurable batch size via `WithCapacity` (`FETCH N`) or single-row (`FETCH NEXT`)
 - Automatic transaction management — cursor lifecycle is handled internally
 - Works with `*pgxpool.Pool`, `*pgx.Conn`, or any `pgx.Tx`
 
@@ -73,12 +73,20 @@ func main() {
 }
 ```
 
+### Options
+
+- `pgxcursor.WithCapacity(n int)` — maximum rows fetched per round-trip (`FETCH N`). Defaults to `0` (`FETCH NEXT`); negative values are treated as `0`.
+- `pgxcursor.WithTxOptions(txOpts pgx.TxOptions)` — passed to `BeginTx` when the underlying `Queryable` implements it.
+- `pgxcursor.WithCloseTimeout(d time.Duration)` — timeout applied when rolling back the cursor transaction in `Rows.Close` (default `5s`; non-positive values are ignored).
+- `pgxcursor.WithHold(enabled bool)` — declares the cursor `WITH HOLD` (default `false`).
+- `pgxcursor.WithScroll(enabled bool)` — declares the cursor `SCROLL` (`true`) or `NO SCROLL` (`false`). When unset, the clause is omitted.
+
 ## Capacity strategy
 
-| `Capacity`    | SQL issued per batch     | Best for                                |
-| ------------- | ------------------------ | --------------------------------------- |
-| `0` (default) | `FETCH NEXT FROM cursor` | Low-memory, one row at a time           |
-| `N > 0`       | `FETCH N FROM cursor`    | Throughput — tune N to your working set |
+| `WithCapacity(n)` | SQL issued per batch     | Best for                                |
+| ----------------- | ------------------------ | --------------------------------------- |
+| `<= 0` (default)  | `FETCH NEXT FROM cursor` | Low-memory, one row at a time           |
+| `N > 0`           | `FETCH N FROM cursor`    | Throughput — tune N to your working set |
 
 ## Development
 
